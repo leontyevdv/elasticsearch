@@ -118,6 +118,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
@@ -242,6 +243,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
 
     private final QueryWarnings singleValueQueryWarnings;
 
+    @Nullable
+    private final Executor shardSetupExecutor;
+
     public EsPhysicalOperationProviders(
         FoldContext foldContext,
         Configuration configuration,
@@ -251,12 +255,38 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         LongSupplier directoryBytesRead,
         QueryWarnings singleValueQueryWarnings
     ) {
+        this(
+            foldContext,
+            configuration,
+            shardContexts,
+            analysisRegistry,
+            plannerSettings,
+            directoryBytesRead,
+            singleValueQueryWarnings,
+            null
+        );
+    }
+
+    /**
+     * @param shardSetupExecutor sets up the shards of a sorted source in parallel, see {@code LuceneSliceQueue#create}, or {@code null}
+     */
+    public EsPhysicalOperationProviders(
+        FoldContext foldContext,
+        Configuration configuration,
+        IndexedByShardId<? extends ShardContext> shardContexts,
+        AnalysisRegistry analysisRegistry,
+        PlannerSettings plannerSettings,
+        LongSupplier directoryBytesRead,
+        QueryWarnings singleValueQueryWarnings,
+        @Nullable Executor shardSetupExecutor
+    ) {
         super(foldContext, analysisRegistry);
         this.configuration = configuration;
         this.shardContexts = shardContexts;
         this.plannerSettings = plannerSettings;
         this.directoryBytesRead = directoryBytesRead;
         this.singleValueQueryWarnings = singleValueQueryWarnings;
+        this.shardSetupExecutor = shardSetupExecutor;
     }
 
     @Override
@@ -637,7 +667,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 scoring,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                context.sortBound()
+                context.sortBound(),
+                shardSetupExecutor
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
             luceneFactory = new TimeSeriesSourceOperator.Factory(

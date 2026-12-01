@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -196,6 +197,44 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             QueryWarnings singleValueQueryWarnings,
             @Nullable SharedSortBound sortBound
         ) {
+            this(
+                contexts,
+                queryFunction,
+                dataPartitioning,
+                autoStrategy,
+                taskConcurrency,
+                maxPageSize,
+                limit,
+                sorts,
+                estimatedPerRowSortSize,
+                needsScore,
+                directoryBytesRead,
+                singleValueQueryWarnings,
+                sortBound,
+                null
+            );
+        }
+
+        /**
+         * @param sortBound the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
+         * @param shardSetupExecutor sets up the shards in parallel, see {@link LuceneSliceQueue#create}, or {@code null}
+         */
+        public Factory(
+            IndexedByShardId<? extends ShardContext> contexts,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            DataPartitioning.AutoStrategy autoStrategy,
+            int taskConcurrency,
+            int maxPageSize,
+            int limit,
+            List<SortBuilder<?>> sorts,
+            long estimatedPerRowSortSize,
+            boolean needsScore,
+            LongSupplier directoryBytesRead,
+            QueryWarnings singleValueQueryWarnings,
+            @Nullable SharedSortBound sortBound,
+            @Nullable Executor shardSetupExecutor
+        ) {
             super(
                 contexts,
                 queryFunction,
@@ -208,7 +247,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 scoreModeFunction(sorts, needsScore),
                 directoryBytesRead,
                 LuceneSliceQueue.MIN_DOCS_PER_SLICE,
-                singleValueQueryWarnings
+                LuceneSliceQueue.LeafSplitGuard.NEVER,
+                singleValueQueryWarnings,
+                shardSetupExecutor
             );
             this.contexts = contexts;
             this.maxPageSize = maxPageSize;

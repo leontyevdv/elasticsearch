@@ -13,12 +13,14 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
@@ -43,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiFunction;
@@ -363,91 +367,210 @@ public final class LuceneSliceQueue {
         int minDocsPerSlice,
         QueryWarnings singleValueQueryWarnings
     ) {
+        return create(
+            contexts,
+            queryFunction,
+            dataPartitioning,
+            autoStrategy,
+            docThresholdForAutoStrategy,
+            taskConcurrency,
+            scoreModeFunction,
+            leafSplitGuard,
+            minDocsPerSlice,
+            singleValueQueryWarnings,
+            null
+        );
+    }
+
+    /**
+     * Prototype switch, not for main: lets a benchmark compare the shards set up in parallel against one after the other.
+     */
+    public static volatile boolean parallelShardSetup = true;
+
+    /**
+     * @param shardSetupExecutor sets up the shards in parallel with the calling thread: builds, rewrites and weighs each
+     *                           shard's queries and cuts them into slices. The drivers of a request start only once every
+     *                           shard is set up, and the other cores are idle until then. The calling thread sets up every
+     *                           shard no other thread has started, so a busy or rejecting executor only costs the
+     *                           parallelism. {@code null} sets them up one after the other on the calling thread.
+     */
+    public static LuceneSliceQueue create(
+        IndexedByShardId<? extends ShardContext> contexts,
+        Function<ShardContext, List<QueryAndTags>> queryFunction,
+        DataPartitioning dataPartitioning,
+        BiFunction<ShardContext, Query, PartitioningStrategy> autoStrategy,
+        int docThresholdForAutoStrategy,
+        int taskConcurrency,
+        Function<ShardContext, ScoreMode> scoreModeFunction,
+        LeafSplitGuard leafSplitGuard,
+        int minDocsPerSlice,
+        QueryWarnings singleValueQueryWarnings,
+        @Nullable Executor shardSetupExecutor
+    ) {
+        List<ShardContext> shards = new ArrayList<>();
+        for (ShardContext ctx : contexts.iterable()) {
+            if (ctx.searcher().getIndexReader().maxDoc() > 0) {
+                shards.add(ctx);
+            }
+        }
+        List<List<ShardQuerySetup>> setups;
+        if (shardSetupExecutor == null || shards.size() < 2 || parallelShardSetup == false) {
+            setups = new ArrayList<>(shards.size());
+            for (ShardContext ctx : shards) {
+                setups.add(
+                    setUpShard(
+                        ctx,
+                        queryFunction,
+                        dataPartitioning,
+                        autoStrategy,
+                        docThresholdForAutoStrategy,
+                        taskConcurrency,
+                        scoreModeFunction,
+                        leafSplitGuard,
+                        minDocsPerSlice,
+                        singleValueQueryWarnings
+                    )
+                );
+            }
+        } else {
+            List<Callable<List<ShardQuerySetup>>> tasks = new ArrayList<>(shards.size());
+            for (ShardContext ctx : shards) {
+                tasks.add(
+                    () -> setUpShard(
+                        ctx,
+                        queryFunction,
+                        dataPartitioning,
+                        autoStrategy,
+                        docThresholdForAutoStrategy,
+                        taskConcurrency,
+                        scoreModeFunction,
+                        leafSplitGuard,
+                        minDocsPerSlice,
+                        singleValueQueryWarnings
+                    )
+                );
+            }
+            Executor forking = task -> {
+                try {
+                    shardSetupExecutor.execute(task);
+                } catch (EsRejectedExecutionException e) {
+                    // the calling thread sets up the shard this task would have taken
+                }
+            };
+            try {
+                setups = new TaskExecutor(forking).invokeAll(tasks);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        // slices are numbered in shard order, as when the shards are set up one after the other
         List<LuceneSlice> slices = new ArrayList<>();
         Map<String, PartitioningStrategy> partitioningStrategies = new HashMap<>();
-
         int nextSliceId = 0;
-        for (ShardContext ctx : contexts.iterable()) {
-            if (ctx.searcher().getIndexReader().maxDoc() == 0) {
-                continue;
-            }
-            long startShard = TaskLoadAttribution.startPart();
-            try {
-                for (QueryAndTags queryAndExtra : queryFunction.apply(ctx)) {
-                    var scoreMode = scoreModeFunction.apply(ctx);
-                    Query query = queryAndExtra.query;
-                    query = scoreMode.needsScores() ? query : new ConstantScoreQuery(query);
-                    /*
-                     * Rewrite the query on the local index so things like fully
-                     * overlapping range queries become match all. It's important
-                     * to do this before picking the partitioning strategy so we
-                     * can pick more aggressive strategies when the query rewrites
-                     * into MatchAll.
-                     *
-                    /*
-                     * Rewrite the query on the local index so things like fully
-                     * overlapping range queries become match all. It's important
-                     * to do this before picking the partitioning strategy so we
-                     * can pick more aggressive strategies when the query rewrites
-                     * into MatchAll.
-                     *
-                     * Sometimes (IVF/BBQ) rewrites run the whole query, and we
-                     * don't have a place to put warnings. So, for now, we use a
-                     * NOOP to discard any warnings we encounter. We'll change soon
-                     * to collect them.
-                     */
-                    try (Releasable ignored = singleValueQueryWarnings.bindDiscarding()) {
-                        query = ctx.searcher().rewrite(query);
-                    } catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                    if (query instanceof MatchNoDocsQuery) {
-                        continue;
-                    }
-                    var partitioning = PartitioningStrategy.pick(dataPartitioning, autoStrategy, docThresholdForAutoStrategy, ctx, query);
-                    partitioningStrategies.put(ctx.shardIdentifier(), partitioning);
-                    var weightAndCache = weight(ctx, query, scoreMode, partitioning);
-                    List<List<PartialLeafReaderContext>> groups = partitioning.groups(
-                        ctx.searcher(),
-                        taskConcurrency,
-                        weightAndCache.weight,
-                        leafSplitGuard,
-                        minDocsPerSlice
-                    );
-                    boolean queryHead = true;
-                    for (List<PartialLeafReaderContext> group : groups) {
-                        if (group.isEmpty() == false) {
-                            final int slicePosition = nextSliceId++;
-                            slices.add(
-                                new LuceneSlice(
-                                    slicePosition,
-                                    queryHead,
-                                    ctx,
-                                    group,
-                                    weightAndCache.weight,
-                                    queryAndExtra.tags,
-                                    weightAndCache.blockedOnCaching
-                                )
-                            );
-                            queryHead = false;
-                        }
+        for (List<ShardQuerySetup> shardSetups : setups) {
+            for (ShardQuerySetup setup : shardSetups) {
+                partitioningStrategies.put(setup.ctx().shardIdentifier(), setup.partitioning());
+                boolean queryHead = true;
+                for (List<PartialLeafReaderContext> group : setup.groups()) {
+                    if (group.isEmpty() == false) {
+                        final int slicePosition = nextSliceId++;
+                        slices.add(
+                            new LuceneSlice(
+                                slicePosition,
+                                queryHead,
+                                setup.ctx(),
+                                group,
+                                setup.weightAndCache().weight,
+                                setup.tags(),
+                                setup.weightAndCache().blockedOnCaching
+                            )
+                        );
+                        queryHead = false;
                     }
                 }
-            } finally {
-                /*
-                 * Rewriting queries can execute searches and trigger disk reads on the local shard.
-                 * We account for the time spent rewriting and preparing queries here so that this
-                 * work is reflected in the shard's search load and contributes to the overall index
-                 * load attribution.
-                 */
-                long now = System.nanoTime();
-                TaskLoadAttribution.Target shardLoad = ctx.stats().searchLoadTarget();
-                // the load of the task counts it too, as it would if its pool charged it
-                QueryLoad.Charging running = QueryLoad.Charging.running();
-                TaskLoadAttribution.charge(running == null ? shardLoad : running.load().charging(shardLoad), now - startShard, now);
             }
         }
         return new LuceneSliceQueue(contexts::get, slices, partitioningStrategies);
+    }
+
+    /**
+     * One query of a shard, rewritten and weighed, with the groups of leaves its slices read.
+     */
+    private record ShardQuerySetup(
+        ShardContext ctx,
+        PartitioningStrategy partitioning,
+        WeightAndCache weightAndCache,
+        List<List<PartialLeafReaderContext>> groups,
+        List<Object> tags
+    ) {}
+
+    /**
+     * Sets up the queries of one shard. Touches only that shard's context, so shards can be set up on different threads.
+     */
+    private static List<ShardQuerySetup> setUpShard(
+        ShardContext ctx,
+        Function<ShardContext, List<QueryAndTags>> queryFunction,
+        DataPartitioning dataPartitioning,
+        BiFunction<ShardContext, Query, PartitioningStrategy> autoStrategy,
+        int docThresholdForAutoStrategy,
+        int taskConcurrency,
+        Function<ShardContext, ScoreMode> scoreModeFunction,
+        LeafSplitGuard leafSplitGuard,
+        int minDocsPerSlice,
+        QueryWarnings singleValueQueryWarnings
+    ) {
+        List<ShardQuerySetup> setups = new ArrayList<>();
+        long startShard = TaskLoadAttribution.startPart();
+        try {
+            for (QueryAndTags queryAndExtra : queryFunction.apply(ctx)) {
+                var scoreMode = scoreModeFunction.apply(ctx);
+                Query query = queryAndExtra.query;
+                query = scoreMode.needsScores() ? query : new ConstantScoreQuery(query);
+                /*
+                 * Rewrite the query on the local index so things like fully
+                 * overlapping range queries become match all. It's important
+                 * to do this before picking the partitioning strategy so we
+                 * can pick more aggressive strategies when the query rewrites
+                 * into MatchAll.
+                 *
+                 * Sometimes (IVF/BBQ) rewrites run the whole query, and we
+                 * don't have a place to put warnings. So, for now, we use a
+                 * NOOP to discard any warnings we encounter. We'll change soon
+                 * to collect them.
+                 */
+                try (Releasable ignored = singleValueQueryWarnings.bindDiscarding()) {
+                    query = ctx.searcher().rewrite(query);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                if (query instanceof MatchNoDocsQuery) {
+                    continue;
+                }
+                var partitioning = PartitioningStrategy.pick(dataPartitioning, autoStrategy, docThresholdForAutoStrategy, ctx, query);
+                var weightAndCache = weight(ctx, query, scoreMode, partitioning);
+                List<List<PartialLeafReaderContext>> groups = partitioning.groups(
+                    ctx.searcher(),
+                    taskConcurrency,
+                    weightAndCache.weight,
+                    leafSplitGuard,
+                    minDocsPerSlice
+                );
+                setups.add(new ShardQuerySetup(ctx, partitioning, weightAndCache, groups, queryAndExtra.tags));
+            }
+        } finally {
+            /*
+             * Rewriting queries can execute searches and trigger disk reads on the local shard.
+             * We account for the time spent rewriting and preparing queries here so that this
+             * work is reflected in the shard's search load and contributes to the overall index
+             * load attribution.
+             */
+            long now = System.nanoTime();
+            TaskLoadAttribution.Target shardLoad = ctx.stats().searchLoadTarget();
+            // the load of the task counts it too, as it would if its pool charged it
+            QueryLoad.Charging running = QueryLoad.Charging.running();
+            TaskLoadAttribution.charge(running == null ? shardLoad : running.load().charging(shardLoad), now - startShard, now);
+        }
+        return setups;
     }
 
     /**

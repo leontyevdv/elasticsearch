@@ -55,6 +55,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -222,6 +223,43 @@ public abstract class LuceneOperator extends SourceOperator {
             LuceneSliceQueue.LeafSplitGuard leafSplitGuard,
             QueryWarnings singleValueQueryWarnings
         ) {
+            this(
+                contextsByShardId,
+                queryFunction,
+                dataPartitioning,
+                autoStrategy,
+                docThresholdForAutoStrategy,
+                taskConcurrency,
+                limit,
+                needsScore,
+                scoreModeFunction,
+                directoryBytesRead,
+                minDocsPerSlice,
+                leafSplitGuard,
+                singleValueQueryWarnings,
+                null
+            );
+        }
+
+        /**
+         * @param shardSetupExecutor sets up the shards in parallel, see {@link LuceneSliceQueue#create}, or {@code null}
+         */
+        protected Factory(
+            IndexedByShardId<? extends ShardContext> contextsByShardId,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            BiFunction<ShardContext, Query, LuceneSliceQueue.PartitioningStrategy> autoStrategy,
+            int docThresholdForAutoStrategy,
+            int taskConcurrency,
+            int limit,
+            boolean needsScore,
+            Function<ShardContext, ScoreMode> scoreModeFunction,
+            LongSupplier directoryBytesRead,
+            int minDocsPerSlice,
+            LuceneSliceQueue.LeafSplitGuard leafSplitGuard,
+            QueryWarnings singleValueQueryWarnings,
+            @Nullable Executor shardSetupExecutor
+        ) {
             this.directoryBytesRead = directoryBytesRead;
             this.singleValueQueryWarnings = singleValueQueryWarnings;
             this.limit = limit;
@@ -236,7 +274,8 @@ public abstract class LuceneOperator extends SourceOperator {
                 scoreModeFunction,
                 leafSplitGuard,
                 minDocsPerSlice,
-                singleValueQueryWarnings
+                singleValueQueryWarnings,
+                shardSetupExecutor
             );
             this.taskConcurrency = Math.min(sliceQueue.totalSlices(), taskConcurrency);
             this.needsScore = needsScore;

@@ -56,6 +56,8 @@ import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.codec.tsdb.PrefixedPartitionsWriter;
 import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormatFactory;
@@ -68,6 +70,7 @@ import org.hamcrest.Matchers;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -75,6 +78,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.simpleReader;
@@ -672,6 +676,92 @@ public class LuceneSliceQueueTests extends ESTestCase {
         } finally {
             ThreadPool.terminate(pool, 10, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * Shards set up in parallel get the same slices, numbered the same way, as shards set up one after the other on the
+     * calling thread. A pool with fewer threads than shards leaves part of the setup to the calling thread.
+     */
+    public void testParallelShardSetupMatchesSerial() throws Exception {
+        int numShards = randomIntBetween(2, 8);
+        List<Directory> directories = new ArrayList<>();
+        List<IndexReader> readers = new ArrayList<>();
+        EsThreadPoolExecutor pool = EsExecutors.newFixed(
+            "test",
+            between(1, 3),
+            -1,
+            EsExecutors.daemonThreadFactory("test", "setup"),
+            new ThreadContext(Settings.EMPTY),
+            EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
+        );
+        try {
+            List<ShardContext> shardContexts = new ArrayList<>();
+            for (int shard = 0; shard < numShards; shard++) {
+                Directory directory = newDirectory();
+                directories.add(directory);
+                IndexReader reader = simpleReader(directory, between(1, 200), between(1, 30));
+                readers.add(reader);
+                shardContexts.add(new LuceneSourceOperatorTests.MockShardContext(reader, shard));
+            }
+            int taskConcurrency = between(1, 8);
+            List<String> serial = describe(createForSetup(shardContexts, taskConcurrency, null));
+            List<String> parallel = describe(createForSetup(shardContexts, taskConcurrency, pool));
+            assertThat(parallel, equalTo(serial));
+        } finally {
+            ThreadPool.terminate(pool, 10, TimeUnit.SECONDS);
+            IOUtils.close(readers);
+            IOUtils.close(directories);
+        }
+    }
+
+    private static LuceneSliceQueue createForSetup(List<ShardContext> shardContexts, int taskConcurrency, Executor executor) {
+        return LuceneSliceQueue.create(
+            new IndexedByShardIdFromList<>(shardContexts),
+            // more than one query for some shards, to keep the order of a shard's queries too
+            context -> context.index() % 2 == 0
+                ? List.of(new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of()))
+                : List.of(
+                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of("a")),
+                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of("b"))
+                ),
+            DataPartitioning.SEGMENT,
+            (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SEGMENT,
+            LuceneOperator.SMALL_INDEX_BOUNDARY,
+            taskConcurrency,
+            context -> ScoreMode.COMPLETE_NO_SCORES,
+            LuceneSliceQueue.LeafSplitGuard.NEVER,
+            LuceneSliceQueue.MIN_DOCS_PER_SLICE,
+            QueryWarnings.NOOP,
+            executor
+        );
+    }
+
+    /**
+     * The slices of the queue by position: shard, whether it heads its query, tags and leaves. Each slice is taken once.
+     */
+    private static List<String> describe(LuceneSliceQueue queue) {
+        List<LuceneSlice> slices = new ArrayList<>();
+        LuceneSlice slice = null;
+        while ((slice = queue.nextSlice(slice)) != null) {
+            slices.add(slice);
+        }
+        slices.sort(Comparator.comparingInt(LuceneSlice::slicePosition));
+        List<String> descriptions = new ArrayList<>();
+        for (LuceneSlice s : slices) {
+            StringBuilder description = new StringBuilder();
+            description.append(s.slicePosition()).append(' ').append(s.shardContext().index()).append(' ').append(s.queryHead());
+            description.append(' ').append(s.tags());
+            for (PartialLeafReaderContext leaf : s.leaves()) {
+                description.append(' ')
+                    .append(leaf.leafReaderContext().ord)
+                    .append(':')
+                    .append(leaf.minDoc())
+                    .append('-')
+                    .append(leaf.maxDoc());
+            }
+            descriptions.add(description.toString());
+        }
+        return descriptions;
     }
 
     public void testTimeSeriesPartitionerSingleSegment() throws IOException {

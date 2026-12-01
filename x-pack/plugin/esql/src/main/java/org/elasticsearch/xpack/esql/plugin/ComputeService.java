@@ -2187,7 +2187,9 @@ public class ComputeService {
             searchService.getIndicesService().getAnalysis(),
             plannerSettings,
             directoryBytesRead,
-            singleValueQueryWarnings
+            singleValueQueryWarnings,
+            // the shards are set up on a search thread, and the other search threads are idle until the drivers start
+            searchExecutor
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
         boolean hasExternalSource = plan.anyMatch(
