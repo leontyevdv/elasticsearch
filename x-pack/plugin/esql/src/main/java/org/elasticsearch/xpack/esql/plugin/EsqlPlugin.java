@@ -409,7 +409,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      */
     public static final Setting<Double> STORED_FIELDS_SEQUENTIAL_PROPORTION = Setting.doubleSetting(
         "index.esql.stored_fields_sequential_proportion",
-        0.20,
+        // benchmark branch only: every sorted page of 10 or more documents takes the sequential reader
+        0.0,
         0,
         1,
         Setting.Property.IndexScope,
