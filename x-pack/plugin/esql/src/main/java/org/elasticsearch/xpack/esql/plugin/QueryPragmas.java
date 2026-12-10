@@ -303,9 +303,10 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Prototype: the most drivers a node starts for one fetch request, below what {@link #TASK_CONCURRENCY} and the
-     * documents of the request allow.
+     * documents of the request allow. For a benchmark, the default is 2, the physical cores of a node of the elastic/logs
+     * nightly.
      */
-    public static final Setting<Integer> FETCH_MAX_DRIVERS = Setting.intSetting("fetch_max_drivers", Integer.MAX_VALUE, 1);
+    public static final Setting<Integer> FETCH_MAX_DRIVERS = Setting.intSetting("fetch_max_drivers", 2, 1);
 
     /**
      * Prototype: the fewest untaken slices of a segment another fetch driver started that a driver with nothing to start
