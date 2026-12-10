@@ -47,6 +47,17 @@ public final class FetchSliceQueue {
     public static final int SLICE_DOCS = 64;
 
     /**
+     * The policy of {@link #create(List)}: a driver with nothing to start takes the first slice left, wherever it is.
+     */
+    public static final int TAKE_THE_FIRST_SLICE_LEFT = 0;
+
+    /**
+     * Prototype: a driver with nothing to start never joins a segment another driver started, so each segment is read by
+     * one driver and builds one source leaf. See {@link #create(List, int)}.
+     */
+    public static final int NEVER_SPLIT_A_SEGMENT = Integer.MAX_VALUE;
+
+    /**
      * Documents of one segment of one shard, sorted by doc, without duplicates. The {@code docs} array belongs to this slice
      * alone and nothing writes it, so the page of the slice wraps it without a copy.
      *
@@ -61,6 +72,15 @@ public final class FetchSliceQueue {
     }
 
     private final AtomicReferenceArray<Slice> slices;
+    /**
+     * Every slice, also once a driver took it, to tell which segment a position belongs to.
+     */
+    private final Slice[] layout;
+    /**
+     * The fewest untaken slices in a row of a started segment that a driver with nothing to start splits off, or
+     * {@link #TAKE_THE_FIRST_SLICE_LEFT}.
+     */
+    private final int minSplitSlices;
     private final int docCount;
     /**
      * The slices of each shard that are not finished, by {@link Slice#shard}.
@@ -82,12 +102,15 @@ public final class FetchSliceQueue {
 
     private FetchSliceQueue(
         List<Slice> slices,
+        int minSplitSlices,
         int docCount,
         List<Integer> shardHeads,
         List<Integer> segmentHeads,
         List<Integer> otherSlices
     ) {
-        this.slices = new AtomicReferenceArray<>(slices.toArray(Slice[]::new));
+        this.layout = slices.toArray(Slice[]::new);
+        this.slices = new AtomicReferenceArray<>(layout.clone());
+        this.minSplitSlices = minSplitSlices;
         this.docCount = docCount;
         Map<Integer, AtomicInteger> unfinishedByShard = new HashMap<>();
         for (Slice slice : slices) {
@@ -105,6 +128,23 @@ public final class FetchSliceQueue {
      * @param shards the documents of each shard, in request order
      */
     public static FetchSliceQueue create(List<FetchDocsSourceOperator.ShardDocs> shards) {
+        return create(shards, TAKE_THE_FIRST_SLICE_LEFT);
+    }
+
+    /**
+     * Prototype: cuts the documents of a request into slices, and sets how a driver that found no shard and no segment to
+     * start helps with a segment another driver started. With {@link #TAKE_THE_FIRST_SLICE_LEFT} it takes the first slice
+     * left. Otherwise it splits the longest run of untaken slices of a started segment in two and takes the second half,
+     * but only a run of at least {@code minSplitSlices}. So it builds one source leaf for several slices, and the driver
+     * that reads the first half keeps going without a jump. {@link #NEVER_SPLIT_A_SEGMENT} keeps every segment on the
+     * driver that started it.
+     *
+     * @param shards the documents of each shard, in request order
+     */
+    public static FetchSliceQueue create(List<FetchDocsSourceOperator.ShardDocs> shards, int minSplitSlices) {
+        if (minSplitSlices < 0) {
+            throw new IllegalArgumentException("[minSplitSlices] must not be negative but was [" + minSplitSlices + "]");
+        }
         List<Slice> slices = new ArrayList<>();
         int docCount = 0;
         List<Integer> shardHeads = new ArrayList<>();
@@ -132,7 +172,7 @@ public final class FetchSliceQueue {
                 runStart = runEnd;
             }
         }
-        return new FetchSliceQueue(slices, docCount, shardHeads, segmentHeads, otherSlices);
+        return new FetchSliceQueue(slices, minSplitSlices, docCount, shardHeads, segmentHeads, otherSlices);
     }
 
     /**
@@ -157,9 +197,51 @@ public final class FetchSliceQueue {
             slice = take(segmentHeads);
         }
         if (slice == null) {
-            slice = take(otherSlices);
+            slice = minSplitSlices == TAKE_THE_FIRST_SLICE_LEFT ? take(otherSlices) : splitAStartedSegment();
         }
         return slice;
+    }
+
+    /**
+     * The first slice of the second half of the longest run of untaken slices of one segment, if it holds at least
+     * {@link #minSplitSlices}, or {@code null}. Every shard and segment head is taken once this runs, so each run follows
+     * a slice another driver took, and that driver reads the first half of the run when it moves on.
+     */
+    @Nullable
+    private Slice splitAStartedSegment() {
+        while (true) {
+            int longestStart = -1;
+            int longestLength = 0;
+            int position = 0;
+            while (position < layout.length) {
+                if (slices.get(position) == null) {
+                    position++;
+                    continue;
+                }
+                int start = position;
+                position++;
+                while (position < layout.length && slices.get(position) != null && sameSegment(layout[start], layout[position])) {
+                    position++;
+                }
+                int length = position - start;
+                if (length > longestLength) {
+                    longestStart = start;
+                    longestLength = length;
+                }
+            }
+            if (longestLength == 0 || longestLength < minSplitSlices) {
+                return null;
+            }
+            Slice slice = slices.getAndSet(longestStart + longestLength / 2, null);
+            if (slice != null) {
+                return slice;
+            }
+            // another driver took it since, so look again
+        }
+    }
+
+    private static boolean sameSegment(Slice a, Slice b) {
+        return a.shard() == b.shard() && a.segment() == b.segment();
     }
 
     /**

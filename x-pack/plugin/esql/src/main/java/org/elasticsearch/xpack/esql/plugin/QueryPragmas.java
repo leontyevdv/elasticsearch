@@ -18,6 +18,7 @@ import org.elasticsearch.common.unit.MemorySizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
+import org.elasticsearch.compute.lucene.read.FetchSliceQueue;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
@@ -300,6 +301,22 @@ public final class QueryPragmas implements Writeable {
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
+    /**
+     * Prototype: the most drivers a node starts for one fetch request, below what {@link #TASK_CONCURRENCY} and the
+     * documents of the request allow.
+     */
+    public static final Setting<Integer> FETCH_MAX_DRIVERS = Setting.intSetting("fetch_max_drivers", Integer.MAX_VALUE, 1);
+
+    /**
+     * Prototype: the fewest untaken slices of a segment another fetch driver started that a driver with nothing to start
+     * splits off, see {@link FetchSliceQueue#create(List, int)}. {@code 0}, the default, takes the first slice left.
+     */
+    public static final Setting<Integer> FETCH_MIN_SPLIT_SLICES = Setting.intSetting(
+        "fetch_min_split_slices",
+        FetchSliceQueue.TAKE_THE_FIRST_SLICE_LEFT,
+        0
+    );
+
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
     public static final List<String> VALID_PRAGMA_NAMES = Stream.of(
@@ -335,6 +352,8 @@ public final class QueryPragmas implements Writeable {
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
         FETCH_PHASE,
+        FETCH_MAX_DRIVERS,
+        FETCH_MIN_SPLIT_SLICES,
         TIME_SERIES_SPLIT_TARGET_MEMORY,
         TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
@@ -690,6 +709,20 @@ public final class QueryPragmas implements Writeable {
     public int minDocsPerSlice(int defaultMinDocsPerSlice) {
         int override = MIN_DOCS_PER_SLICE.get(settings);
         return override > 0 ? override : defaultMinDocsPerSlice;
+    }
+
+    /**
+     * Prototype: the {@code fetch_max_drivers} pragma.
+     */
+    public int fetchMaxDrivers() {
+        return FETCH_MAX_DRIVERS.get(settings);
+    }
+
+    /**
+     * Prototype: the {@code fetch_min_split_slices} pragma.
+     */
+    public int fetchMinSplitSlices() {
+        return FETCH_MIN_SPLIT_SLICES.get(settings);
     }
 
     /**

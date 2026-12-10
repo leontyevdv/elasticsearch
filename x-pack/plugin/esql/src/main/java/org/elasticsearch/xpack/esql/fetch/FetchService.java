@@ -330,7 +330,7 @@ public final class FetchService {
                 if (setupLoad != null) {
                     TaskLoadAttribution.attribute(setupLoad);
                 }
-                FetchSliceQueue slices = FetchSliceQueue.create(docs);
+                FetchSliceQueue slices = FetchSliceQueue.create(docs, request.configuration().pragmas().fetchMinSplitSlices());
                 pagesBySlice = new ArrayList<>(slices.sliceCount());
                 for (int s = 0; s < slices.sliceCount(); s++) {
                     pagesBySlice.add(new ArrayList<>(1));
@@ -489,7 +489,8 @@ public final class FetchService {
             // A driver gets at least about one full slice of documents, also when the documents lie in many small slices.
             // A slice holds at most SLICE_DOCS documents, so this never starts more drivers than slices.
             int fullSlices = Math.ceilDiv(slices.docCount(), FetchSliceQueue.SLICE_DOCS);
-            int driverCount = Math.max(1, Math.min(taskConcurrency, fullSlices));
+            int maxDrivers = request.configuration().pragmas().fetchMaxDrivers();
+            int driverCount = Math.max(1, Math.min(Math.min(taskConcurrency, maxDrivers), fullSlices));
             List<Driver> drivers = new ArrayList<>(driverCount);
             boolean success = false;
             try {

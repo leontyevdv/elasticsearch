@@ -12,7 +12,9 @@ import org.elasticsearch.test.ESTestCase;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 
 import static org.elasticsearch.compute.lucene.read.FetchSliceQueue.SLICE_DOCS;
@@ -122,22 +124,84 @@ public class FetchSliceQueueTests extends ESTestCase {
     }
 
     /**
-     * Drivers on several threads take every slice, and each slice once.
+     * A driver with nothing to start splits the longest run of untaken slices of a started segment and takes the first
+     * slice of its second half. Runs shorter than the minimum stay with the driver that reads toward them.
+     */
+    public void testASplitTakesTheSecondHalfOfTheLongestRun() {
+        FetchSliceQueue queue = FetchSliceQueue.create(List.of(shard(0, run(0, 0, 6 * SLICE_DOCS, 1))), 2);
+        FetchSliceQueue.Slice first = queue.nextSlice(null);
+        assertThat(first.position(), equalTo(0));
+        // untaken: 1 to 5
+        FetchSliceQueue.Slice second = queue.nextSlice(null);
+        assertThat(second.position(), equalTo(3));
+        // untaken: 1 and 2, then 4 and 5. The first of the longest runs wins.
+        assertThat(queue.nextSlice(null).position(), equalTo(2));
+        // untaken: 1, then 4 and 5
+        assertThat(queue.nextSlice(null).position(), equalTo(5));
+        assertThat("runs of one slice stay with the driver before them", queue.nextSlice(null), nullValue());
+        assertThat(queue.nextSlice(first).position(), equalTo(1));
+        assertThat(queue.nextSlice(second).position(), equalTo(4));
+    }
+
+    public void testASplitNeedsTheMinimumOfSlices() {
+        FetchSliceQueue queue = FetchSliceQueue.create(List.of(shard(0, run(0, 0, 3 * SLICE_DOCS, 1))), 3);
+        FetchSliceQueue.Slice slice = queue.nextSlice(null);
+        assertThat(slice.position(), equalTo(0));
+        assertThat("two untaken slices are fewer than three", queue.nextSlice(null), nullValue());
+        slice = queue.nextSlice(slice);
+        assertThat(slice.position(), equalTo(1));
+        assertThat(queue.nextSlice(slice).position(), equalTo(2));
+    }
+
+    /**
+     * Without splits each segment goes to the one driver that started it, also when drivers on several threads race.
+     */
+    public void testNeverSplittingKeepsEachSegmentOnOneDriver() {
+        FetchSliceQueue queue = FetchSliceQueue.create(randomShards(), FetchSliceQueue.NEVER_SPLIT_A_SEGMENT);
+        List<List<FetchSliceQueue.Slice>> takenByDriver = takeInParallel(queue, between(2, 8));
+        Map<List<Integer>, Integer> driverBySegment = new HashMap<>();
+        for (int d = 0; d < takenByDriver.size(); d++) {
+            for (FetchSliceQueue.Slice slice : takenByDriver.get(d)) {
+                Integer driver = driverBySegment.putIfAbsent(List.of(slice.shard(), slice.segment()), d);
+                assertThat("segment " + slice.segment() + " of shard " + slice.shard(), driver == null ? d : driver, equalTo(d));
+            }
+        }
+        assertEverySliceTakenOnce(queue, takenByDriver);
+    }
+
+    public void testRejectsANegativeMinimumOfSlices() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> FetchSliceQueue.create(randomShards(), -1));
+        assertThat(e.getMessage(), equalTo("[minSplitSlices] must not be negative but was [-1]"));
+    }
+
+    /**
+     * Drivers on several threads take every slice, and each slice once, whatever the drivers do with a started segment.
      */
     public void testEverySliceGoesToOneDriver() {
-        FetchSliceQueue queue = FetchSliceQueue.create(randomShards());
-        int drivers = between(2, 8);
-        List<List<Integer>> takenByDriver = new ArrayList<>();
+        int minSplitSlices = randomFrom(FetchSliceQueue.TAKE_THE_FIRST_SLICE_LEFT, between(1, 4), FetchSliceQueue.NEVER_SPLIT_A_SEGMENT);
+        FetchSliceQueue queue = FetchSliceQueue.create(randomShards(), minSplitSlices);
+        assertEverySliceTakenOnce(queue, takeInParallel(queue, between(2, 8)));
+    }
+
+    /**
+     * The slices each of {@code drivers} drivers took, each driver on its own thread asking for the slice after its last.
+     */
+    private static List<List<FetchSliceQueue.Slice>> takeInParallel(FetchSliceQueue queue, int drivers) {
+        List<List<FetchSliceQueue.Slice>> takenByDriver = new ArrayList<>();
         for (int d = 0; d < drivers; d++) {
             takenByDriver.add(new ArrayList<>());
         }
         runInParallel(drivers, d -> {
             for (FetchSliceQueue.Slice slice = queue.nextSlice(null); slice != null; slice = queue.nextSlice(slice)) {
-                takenByDriver.get(d).add(slice.position());
+                takenByDriver.get(d).add(slice);
             }
         });
+        return takenByDriver;
+    }
+
+    private static void assertEverySliceTakenOnce(FetchSliceQueue queue, List<List<FetchSliceQueue.Slice>> takenByDriver) {
         List<Integer> all = new ArrayList<>();
-        takenByDriver.forEach(all::addAll);
+        takenByDriver.forEach(taken -> taken.forEach(slice -> all.add(slice.position())));
         Collections.sort(all);
         List<Integer> expected = new ArrayList<>();
         for (int position = 0; position < queue.sliceCount(); position++) {
