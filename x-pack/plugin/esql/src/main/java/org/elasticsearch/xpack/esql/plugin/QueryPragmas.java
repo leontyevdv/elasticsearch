@@ -309,11 +309,12 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Prototype: the fewest untaken slices of a segment another fetch driver started that a driver with nothing to start
-     * splits off, see {@link FetchSliceQueue#create(List, int)}. {@code 0}, the default, takes the first slice left.
+     * splits off, see {@link FetchSliceQueue#create(List, int)}. {@code 0} takes the first slice left. For a benchmark,
+     * the default never splits a segment.
      */
     public static final Setting<Integer> FETCH_MIN_SPLIT_SLICES = Setting.intSetting(
         "fetch_min_split_slices",
-        FetchSliceQueue.TAKE_THE_FIRST_SLICE_LEFT,
+        FetchSliceQueue.NEVER_SPLIT_A_SEGMENT,
         0
     );
 
