@@ -123,7 +123,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             shape = switch (shape) {
                 case Declined declined -> declined;
                 case Candidate candidate -> paysOff(candidate);
-                case ForkFetch.Candidate ignored -> new Declined("the cost of the fetch phase of a [FORK] is not modeled yet");
+                // measures the fetch of every FORK the rule accepts, before a cost rule exists
+                case ForkFetch.Candidate fork -> fork;
             };
         }
         return switch (shape) {
