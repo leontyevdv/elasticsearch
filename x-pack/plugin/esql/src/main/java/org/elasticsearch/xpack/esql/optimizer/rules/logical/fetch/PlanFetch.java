@@ -889,7 +889,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     private static Shape paysOff(Candidate candidate) {
         if (candidate.fromAFork()) {
-            return new Declined("the cost of the fetch phase of a [FORK] is not modeled yet");
+            // measures the fetch of every FORK the rule accepts, before a cost rule exists
+            return candidate;
         }
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
